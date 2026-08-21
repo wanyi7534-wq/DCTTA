@@ -2,14 +2,18 @@ import glob
 
 import torch
 import torchvision
-import matplotlib
-import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image
 
 # import skvideo.io
 
-matplotlib.use('agg')
+def _get_pyplot():
+    """Import optional plotting support only for visualization helpers."""
+    import matplotlib
+
+    matplotlib.use('agg')
+    import matplotlib.pyplot as plt
+    return plt
 
 
 def prepare_hazy_image(file_name):
@@ -133,6 +137,7 @@ def plot_image_grid(name, images_np, interpolation='lanczos', output_path="outpu
         nrow: how many images will be in one row
         interpolation: interpolation used in plt.imshow
     """
+    plt = _get_pyplot()
     assert len(images_np) == 2
     n_channels = max(x.shape[0] for x in images_np)
     assert (n_channels == 3) or (n_channels == 1), "images should have 1 or 3 channels"
@@ -181,6 +186,7 @@ def images_to_video(images_dir, name, gray=True):
 
 
 def save_heatmap(name, image_np):
+    plt = _get_pyplot()
     cmap = plt.get_cmap('jet')
 
     rgba_img = cmap(image_np)
@@ -189,6 +195,7 @@ def save_heatmap(name, image_np):
 
 
 def save_graph(name, graph_list, output_path="output/"):
+    plt = _get_pyplot()
     plt.clf()
     plt.plot(graph_list)
     plt.savefig(output_path + name + ".png")
@@ -229,6 +236,7 @@ def save_graphs(name, graph_dict, output_path="output/"):
     :param dict graph_dict: a dict from the name of the list to the list itself.
     :return:
     """
+    plt = _get_pyplot()
     plt.clf()
     fig, ax = plt.subplots()
     for k, v in graph_dict.items():

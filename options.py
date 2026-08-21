@@ -15,6 +15,12 @@ parser.add_argument('--de_type', nargs='+', default=['denoise_15', 'denoise_25',
                     help='which type of degradations is training and testing for.')
 
 parser.add_argument('--num_workers', type=int, default=16, help='number of workers.')
+parser.add_argument('--max_samples', type=int, default=None,
+                    help='limit paired images for a smoke test; default uses the full dataset')
+parser.add_argument('--smoke_patch_size', type=int, default=None,
+                    help='override the adaptation crop size for a smoke test; default keeps --patch_size')
+parser.add_argument('--memory_monitor', action='store_true',
+                    help='log CUDA allocated/reserved/peak memory at DCTTA stage boundaries')
 
 # path
 parser.add_argument('--data_file_dir', type=str, default='data_dir/',  help='where clean images of denoising saves.')

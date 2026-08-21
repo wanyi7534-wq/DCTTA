@@ -16,7 +16,6 @@ import time
 import math
 
 
-import clip
 import os
 import sys
 from net.arch_util import LayerNorm2d
@@ -850,9 +849,6 @@ class DGRN(nn.Module):
 
 from torch.nn.modules.utils import _pair
 
-from mmcv.ops import modulated_deform_conv2d
-
-
 class DCN_layer(nn.Module):
     def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0, dilation=1,
                  groups=1, deformable_groups=1, bias=True, extra_offset_mask=True):
@@ -900,6 +896,13 @@ class DCN_layer(nn.Module):
         self.conv_offset_mask.bias.data.zero_()
 
     def forward(self, input_feat, inter):
+        try:
+            from mmcv.ops import modulated_deform_conv2d
+        except ImportError as exc:
+            raise ImportError(
+                "DCN_layer is an optional legacy component and requires mmcv. "
+                "The active PromptIR path does not require it."
+            ) from exc
         feat_degradation = torch.cat([input_feat, inter], dim=1)
 
         out = self.conv_offset_mask(feat_degradation)

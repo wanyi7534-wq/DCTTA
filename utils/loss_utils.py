@@ -6,6 +6,11 @@ import torchvision
 from torch.nn import functional as F
 from torch import autograd as autograd
 import scipy.io as sio
+from pathlib import Path
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_WAVELET_PATH = REPO_ROOT / "pretrain" / "wavelet.mat"
 
 class GANLoss(nn.Module):
     def __init__(self, use_lsgan=True, target_real_label=1.0, target_fake_label=0.0,
@@ -131,8 +136,8 @@ class PerceptualLoss(nn.Module):
 
 
 
-class WaveletTransform(nn.Module): 
-    def __init__(self, scale=2, dec=True, params_path='/data2/tn/code/work_tta/DCTTA/pretrain/wavelet.mat', transpose=False, cdim=3):
+class WaveletTransform(nn.Module):
+    def __init__(self, scale=2, dec=True, params_path=None, transpose=False, cdim=3):
         super(WaveletTransform, self).__init__()
         
         self.scale = scale
@@ -147,10 +152,10 @@ class WaveletTransform(nn.Module):
                 
         nc = cdim * ks * ks
         
-        try:
-            self.dct = sio.loadmat(params_path)
-        except:
-            self.dct = sio.loadmat(params_path.split('/')[-1])
+        params_path = Path(params_path) if params_path is not None else DEFAULT_WAVELET_PATH
+        if not params_path.is_file():
+            raise FileNotFoundError(f"Wavelet parameters not found: {params_path}")
+        self.dct = sio.loadmat(str(params_path))
         self.weight = nn.Parameter(torch.from_numpy(self.dct['rec%d' % self.ks])[:self.ks*self.ks])
         self.weight.requires_grad = False
         

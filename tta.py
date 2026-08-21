@@ -1,7 +1,6 @@
 import os
 import random
 import torch
-import torch.optim as optim
 import torch.nn.functional as F
 from torchvision import transforms
 from copy import deepcopy
@@ -11,14 +10,12 @@ import utils.utils_image as util
 from utils.loss_utils import PerceptualLoss,WaveletTransform
 
 from tqdm import tqdm
-import matplotlib.pyplot as plt
 # import utils.utils_blindsr_plus as blindsr_plus
 # import utils.basicsr_degradations as degradations
 # from utils.diffjpeg import DiffJPEG
 import numpy as np
 from utils.image_io import save_image_tensor
 import logging
-import subprocess
 from itertools import cycle
 from torchvision.transforms import RandomHorizontalFlip, RandomRotation
 import torch.nn as nn
@@ -36,6 +33,20 @@ import torch.nn as nn
 
 
 logger = logging.getLogger(__name__)
+
+
+def log_cuda_memory(stage, enabled=True, log=None):
+    """Log CUDA allocator statistics without synchronizing or running work."""
+    if not enabled or not torch.cuda.is_available():
+        return
+    mib = 1024 ** 2
+    message = (
+        f"[CUDA memory] {stage}: "
+        f"allocated={torch.cuda.memory_allocated() / mib:.1f} MiB, "
+        f"reserved={torch.cuda.memory_reserved() / mib:.1f} MiB, "
+        f"peak={torch.cuda.max_memory_allocated() / mib:.1f} MiB"
+    )
+    (log or logger).info(message)
 
 def configure_model(opt, model,airnet=False):
     """Configure model for use with TTA."""
@@ -188,12 +199,34 @@ class SRTTA():
         self.compute_loss = compute_loss
 
         ###用于fisher_restoration
-        self.model_state = deepcopy(model.state_dict())
+        # Fisher restoration needs the source values, but not a second complete
+        # GPU copy. Values are transferred one parameter at a time when restored.
+        self.model_state = {
+            name: value.detach().cpu().clone()
+            for name, value in model.state_dict().items()
+        }
         self.optimizer_state = deepcopy(optimizer.state_dict())
         
         self.fishers = {}
         self.logger = logger
         self.model_teacher = create_ema_model(self.model)
+        # Build VGG once on CPU. It is moved to CUDA only when the perceptual
+        # loss is first used, after Fisher and RDDM pseudo-label generation.
+        self.perceptual_loss = PerceptualLoss().eval()
+        self.perceptual_loss_on_device = False
+        self.l1_loss = nn.L1Loss()
+        self._log_cuda_memory("Teacher created")
+
+    def _log_cuda_memory(self, stage):
+        log_cuda_memory(
+            stage,
+            getattr(self.opt, 'memory_monitor', False),
+            self.logger,
+        )
+
+    def _empty_cuda_cache(self):
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def __call__(self, train_loader, input_img, img_name,degeneration_model,text_code=None):
 
@@ -203,6 +236,7 @@ class SRTTA():
             # self.test_time_adaptation(train_loader,degeneration_model,iteration)
 
             self.test_time_adaptation(train_loader,input_img,img_name,degeneration_model,iteration,text_code)
+            self._empty_cuda_cache()
 
             input_img = input_img.cuda()
             
@@ -274,14 +308,10 @@ class SRTTA():
 
         elif self.airnet==0:
             ###############################原始
+            self._log_cuda_memory("pseudo-label before")
             with torch.no_grad():
                 pslabel_list = []
                 for _ in range(4):
-                    # print("DEBUG degrad_patch type:", type(degrad_patch))
-                    tmp = self.model_teacher(RPF(degrad_patch))
-                    # print("DEBUG after RPF:", type(tmp))
-                    # print(tmp.size())
-
                     pslabel1 = RPF(self.model_teacher(RPF(degrad_patch)))
                     pslabel2 = RPF(Rn90(self.model_teacher(R90(RPF(degrad_patch)))))
                     pslabel3 = RPF(Rn180(self.model_teacher(R180(RPF(degrad_patch)))))
@@ -291,14 +321,21 @@ class SRTTA():
                     pslabel7 = Rn180(self.model_teacher(R180(degrad_patch)))
                     pslabel8 = Rn270(self.model_teacher(R270(degrad_patch)))
                     pslabel_list.append((pslabel1+pslabel2+pslabel3+pslabel4+pslabel5+pslabel6+pslabel7+pslabel8) / 8.)
+                    del pslabel1, pslabel2, pslabel3, pslabel4
+                    del pslabel5, pslabel6, pslabel7, pslabel8
 
                 stacked_pslabel =torch.stack(pslabel_list)
                 out_tea_gt = torch.mean(stacked_pslabel, dim=0) 
                 var = torch.var(stacked_pslabel, unbiased=False, dim=0)
                 confidence = 3/2 - torch.sigmoid(var/ 0.0004)
                 # print("!!!!!!!!296",confidence)
+                del pslabel_list, stacked_pslabel, var
+            self._empty_cuda_cache()
+            self._log_cuda_memory("pseudo-label after")
 
+            self._log_cuda_memory("RDDM forward before")
             second_lq = degeneration_model.train(degrad_patch,out_tea_gt,de_id)
+            self._log_cuda_memory("RDDM forward after")
 
 
             with torch.no_grad():
@@ -310,11 +347,6 @@ class SRTTA():
             with torch.no_grad():
                 pslabel_list = []
                 for _ in range(1):
-                    # print("DEBUG degrad_patch type:", type(degrad_patch))
-                    tmp = self.model_teacher(RPF(degrad_patch),text_code)
-                    # print("DEBUG after RPF:", type(tmp))
-                    # print(tmp.size())
-
                     pslabel1 = RPF(self.model_teacher(RPF(degrad_patch),text_code))
                     pslabel2 = RPF(Rn90(self.model_teacher(R90(RPF(degrad_patch)),text_code)))
                     pslabel3 = RPF(Rn180(self.model_teacher(R180(RPF(degrad_patch)),text_code)))
@@ -377,21 +409,23 @@ class SRTTA():
                     key = f"{nm}.{npp}"
                     if key not in self.fishers:
                         continue  # 跳过没有Fisher信息的参数
-                    mask = self.fishers[key][-1]
                     with torch.no_grad():
-                        p.data = self.model_state[key] * mask + p * (1. - mask)
+                        source = self.model_state[key].to(device=p.device, dtype=p.dtype)
+                        mask = self.fishers[key][-1].to(device=p.device)
+                        p.copy_(torch.where(mask, source, p))
+                        del source, mask
 
 
 
     def compute_loss2(self,pred, target,E_LPF,L_LPF,cof):
     # def compute_loss2(self,pred, target,cof):
-        G_lossfn = nn.L1Loss().to(self.device)
+        self._log_cuda_memory("loss forward before")
+        if not self.perceptual_loss_on_device:
+            self.perceptual_loss.to(self.device)
+            self.perceptual_loss_on_device = True
 
-        P_lossfn = PerceptualLoss().to(self.device)
-
-        RL_lossfn = nn.L1Loss().to(self.device)
-
-        loss = self.G_lossfn_weight * G_lossfn(cof*pred, cof*target) + self.P_lossfn_weight * P_lossfn(pred, target) +self.RL_lossfn_weight * RL_lossfn(E_LPF,L_LPF)
+        loss = self.G_lossfn_weight * self.l1_loss(cof*pred, cof*target) + self.P_lossfn_weight * self.perceptual_loss(pred, target) +self.RL_lossfn_weight * self.l1_loss(E_LPF,L_LPF)
+        self._log_cuda_memory("loss forward after")
         
         return loss
 
@@ -401,13 +435,12 @@ class SRTTA():
             return self.fishers
 
         fishers = {}
-        fisher_optimizer = optim.Adam(self.model.parameters())
 
         for idx, (filename,img_lr,clean_patch) in tqdm(enumerate(test_loaders,  start=1), total=len(test_loaders)):
 
             img_lr = img_lr.cuda()
-            clean_patch = clean_patch.cuda()
-            fisher_optimizer.zero_grad()
+            # clean_patch is not part of the Fisher consistency objective.
+            self.model.zero_grad(set_to_none=True)
 
             tran_imgs, tran_ops = utils_tta.augment_transform(img_lr)
             tran_imgs.reverse() # the last item is img_lr
@@ -444,24 +477,34 @@ class SRTTA():
             # # computer fisher
             for name, param in self.model.named_parameters():
                 if param.grad is not None:
-                    fisher = param.grad.data.clone().detach() ** 2
+                    fisher = param.grad.detach().square()
                     if name in fishers:
                         fishers[name] += fisher 
                     else:
                         fishers[name] = fisher 
+            # The squared gradients above are all that Fisher needs. Drop the
+            # final PromptIR graph and augmentation outputs before top-k masks.
+            del loss, sr_pseudo, sr_imgs, sr_img
+            del tran_imgs, tran_ops, tran_img, img_lr
+            self._empty_cuda_cache()
 
         # computer mask based on the fisher
         for name, param in self.model.named_parameters():
             if param.grad is not None:
                 fisher = fishers[name].flatten() # TODO: check whether flatten is reverse
                 _, mask_idx = torch.topk(fisher, k=int(len(fisher) * self.opt.fisher_ratio))
-                mask = param.new_zeros(param.shape).flatten() # ensure the mask and p are in the save devide 
-                mask[mask_idx] = 1
+                mask = torch.zeros(param.numel(), dtype=torch.bool, device=param.device)
+                mask[mask_idx] = True
                 mask = mask.view(param.shape)
-                self.fishers.update({name: [fisher, mask]})
+                # Restoration is parameter-wise, so keeping Fisher and masks on
+                # CPU removes two complete model-sized CUDA snapshots.
+                self.fishers.update({name: [fisher.detach().cpu(), mask.cpu()]})
+                del fisher, mask_idx, mask
 
         # self.fishers = fishers
-        fisher_optimizer.zero_grad()
+        self.model.zero_grad(set_to_none=True)
+        del fishers
+        self._empty_cuda_cache()
 
         # for key in self.fishers:
         #     logger.info(f"Fisher Key: {key}")
@@ -471,7 +514,19 @@ class SRTTA():
             fisher_value = fisher_data[0]  
             logger.info(f"Fisher Key: {name}, Fisher Importance: {fisher_value.mean().item():.6f}")
 
-        return fisher
+        return self.fishers
+
+    def release_adaptation_resources(self):
+        """Release objects that are provably unused after the adaptation loop."""
+        self.model_teacher = None
+        self.perceptual_loss = None
+        self.perceptual_loss_on_device = False
+        self.fishers.clear()
+        self.model_state.clear()
+        self.optimizer_state = None
+        self.optimizer.zero_grad(set_to_none=True)
+        self.optimizer.state.clear()
+        self._empty_cuda_cache()
 
 
 

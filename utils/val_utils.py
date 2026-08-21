@@ -2,7 +2,6 @@
 import time
 import numpy as np
 from skimage.metrics import peak_signal_noise_ratio, structural_similarity
-from skvideo.measure import niqe
 
 
 
@@ -104,6 +103,8 @@ def compute_psnr_ssim_single(recovered, clean):
 
 
 def compute_niqe(image):
+    from skvideo.measure import niqe
+
     image = np.clip(image.detach().cpu().numpy(), 0, 1)
     image = image.transpose(0, 2, 3, 1)
     niqe_val = niqe(image)

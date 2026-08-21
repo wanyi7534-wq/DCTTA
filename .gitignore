@@ -1,0 +1,25 @@
+__pycache__/
+*.py[cod]
+
+# Model weights and generated checkpoints
+*.ckpt
+*.pt
+*.pth
+*.pth.tar
+
+# Local experiment artifacts
+experiment/
+logs/
+*.log
+output/
+results/test/
+results/test_timestep_*/
+results/sample/
+results/*_reproduction/
+
+# Tool and framework caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+.cache/

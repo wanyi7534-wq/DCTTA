@@ -1,43 +1,40 @@
-import subprocess
+from pathlib import Path
 from tqdm import tqdm
 from torch.nn import init
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 from torchvision import models, transforms
 from utils.dataset_utils import PromptTrainDataset, PairedImageDataset, PromptTrainDataset_Simple
 from net.model import PromptIR
-from utils.schedulers import LinearWarmupCosineAnnealingLR
 from utils.image_io import save_image_tensor
 import numpy as np
-import wandb
 from options import options as opt
-from lightning.pytorch.loggers import WandbLogger,TensorBoardLogger
 import tta
-from copy import deepcopy
-import utils.utils_tta as util
 from utils.val_utils import AverageMeter, compute_psnr_ssim
-import os
-import torch
 import logging
 import random
 from RDDM.net import ResidualDiffusionModel
 
-from net.model import StudentModel
 
 
 
-log_filename = 'train.log'
-logging.basicConfig(
-    level=logging.INFO, 
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler(log_filename, mode='w'), 
-        logging.StreamHandler()  
-    ]
-)
-logger = logging.getLogger(__name__) 
+ROOT = Path(__file__).resolve().parent
+logger = logging.getLogger(__name__)
+
+
+def configure_logging():
+    log_dir = ROOT / 'logs'
+    log_dir.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(levelname)s - %(message)s',
+        handlers=[
+            logging.FileHandler(log_dir / 'dctta_reproduction.log', mode='w'),
+            logging.StreamHandler(),
+        ],
+    )
 
 
 
@@ -189,21 +186,28 @@ def setup_tta(opt, model,logger):
     model = tta.configure_model(opt, model)
     params, _ = tta.collect_params(model)
     optimizer = optim.Adam(params, lr=opt.lr, betas=opt.betas)
-    return tta.SRTTA(opt, model, optimizer,logger)
+    return tta.SRTTA(opt, model, optimizer, logger=logger)
 
 
 def main(opt):
+    configure_logging()
     set_seed(23)
 
-    os.environ["CUDA_VISIBLE_DEVICES"] = "4"
+    device = torch.device("cuda:0")
 
-    device = torch.device("cuda")
-
-    lq_dir = '/data2/tn/code/work_tta/DCTTA/testdata/Rain100H/LQ'
-    gt_dir = '/data2/tn/code/work_tta/DCTTA/testdata/Rain100H/GT'
+    lq_dir = ROOT / 'testdata' / 'Rain100H' / 'LQ'
+    gt_dir = ROOT / 'testdata' / 'Rain100H' / 'GT'
 
 
-    trainset = PromptTrainDataset_Simple(lq_dir, gt_dir, patch_size=320) 
+    adaptation_patch_size = opt.smoke_patch_size or opt.patch_size
+    if adaptation_patch_size <= 0 or adaptation_patch_size % 16 != 0:
+        raise ValueError("The adaptation patch size must be a positive multiple of 16.")
+    if opt.smoke_patch_size is not None:
+        logger.info(f"Smoke-test adaptation patch size: {adaptation_patch_size}x{adaptation_patch_size}")
+
+    trainset = PromptTrainDataset_Simple(lq_dir, gt_dir, patch_size=adaptation_patch_size)
+    if opt.max_samples is not None:
+        trainset = Subset(trainset, range(min(opt.max_samples, len(trainset))))
 
     
     train_loader = DataLoader(
@@ -212,9 +216,15 @@ def main(opt):
     )
     logger.info(f"训练集大小: {len(train_loader)}")
 
-    ckpt_path = "./pretrain/model.ckpt"
+    ckpt_path = ROOT / 'pretrain' / 'model.ckpt'
 
-    # ckpt_path = "./pretrain/epoch=80.ckpt" #5task
+    # ckpt_path = ROOT / 'pretrain' / 'epoch=80.ckpt'  # 5-task
+
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(
+            f"PromptIR checkpoint not found: {ckpt_path}. "
+            "Place the official 3-task model.ckpt in the pretrain directory."
+        )
 
 
 
@@ -225,21 +235,27 @@ def main(opt):
 
     new_state_dict = {key.replace("net.", ""): value for key, value in state_dict.items()}
     model.load_state_dict(new_state_dict, strict=False)
-
-    origin_model = deepcopy(model)
+    # The loaded tensors are no longer needed after they have been copied into
+    # PromptIR. Keeping the checkpoint mapping alive wastes host memory.
+    del checkpoint, state_dict, new_state_dict
 
     model = model.cuda()
-    origin_model = origin_model.cuda()
+    tta.log_cuda_memory("PromptIR loaded", opt.memory_monitor, logger)
     tta_model = setup_tta(opt, model,logger)
-    
-    degeneration_model = Degradation(opt).to(device)
-    
+
     ##############compute fisher
 
     if opt.compute_fisher:
         logger.info(f"-------------compute fisher to select the important params--------------")
+        tta.log_cuda_memory("Fisher before", opt.memory_monitor, logger)
         tta_model.compute_fisher(train_loader)
-            
+        torch.cuda.empty_cache()
+        tta.log_cuda_memory("Fisher after", opt.memory_monitor, logger)
+
+    # RDDM is not used by Fisher. Constructing it here avoids keeping the
+    # diffusion model resident during the most memory-intensive Fisher forward.
+    degeneration_model = Degradation(opt).to(device)
+    tta.log_cuda_memory("RDDM created", opt.memory_monitor, logger)
 
     for batch_idx, (de_id, degrad_patch,clean_patch) in tqdm(enumerate(train_loader), total=len(train_loader), desc="Training Progress"):
         degrad_patch= degrad_patch.cuda()
@@ -251,6 +267,14 @@ def main(opt):
         logger.info(f"{batch_idx}")
         restored = tta_model(train_loader, degrad_patch, de_id, degeneration_model)
         
+    # Adaptation-only objects are no longer needed by the final Student
+    # evaluation. Releasing them here does not alter any adaptation update.
+    del degeneration_model
+    if len(train_loader) > 0:
+        del restored, degrad_patch, clean_patch
+    tta_model.release_adaptation_resources()
+    torch.cuda.empty_cache()
+    tta.log_cuda_memory("adaptation resources released", opt.memory_monitor, logger)
 
     logger.info(f"-------------保存模型--------------")
     # tta_model.save(batch_idx, ckpt_name="promptir_3task_tta.ckpt")
@@ -258,6 +282,8 @@ def main(opt):
     logger.info(f"-------------开始推理与评估--------------")
 
     testset = PairedImageDataset(lq_dir, gt_dir)   # ← 新增部分
+    if opt.max_samples is not None:
+        testset = Subset(testset, range(min(opt.max_samples, len(testset))))
     test_loader = DataLoader(
         testset, batch_size=1, pin_memory=True,
         shuffle=False, num_workers=opt.num_workers
@@ -273,6 +299,9 @@ def main(opt):
 
     # 这里可以用相同的 train_loader，也可以加载新的 test_loader
     
+    output_path = ROOT / 'results' / 'Rain100H_DCTTA_reproduction'
+    output_path.mkdir(parents=True, exist_ok=True)
+
     for batch_idx, (de_id, degrad_patch, clean_patch) in tqdm(enumerate(test_loader), total=len(test_loader), desc="Evaluation Progress"):
         degrad_patch = degrad_patch.cuda()
         clean_patch = clean_patch.cuda()
@@ -286,9 +315,8 @@ def main(opt):
         ssim_meter.update(ssim)
 
         # 保存恢复图像
-        output_path = '/data2/tn/code/work_tta/DCTTA/results/Rain100H_DCTTA/'
-        subprocess.check_output(['mkdir', '-p', output_path])
-        save_image_tensor(restored, output_path + de_id[0].split('.')[0] + ".png")
+        output_file = output_path / f"{Path(de_id[0]).stem}.png"
+        save_image_tensor(restored, output_file)
 
     logger.info(f"平均PSNR: {psnr_meter.avg:.3f}, 平均SSIM: {ssim_meter.avg:.4f}")
     print(f"平均PSNR: {psnr_meter.avg:.3f}, 平均SSIM: {ssim_meter.avg:.4f}")

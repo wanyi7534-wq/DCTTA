@@ -1,43 +1,39 @@
-import subprocess
+from pathlib import Path
 from tqdm import tqdm
 from torch.nn import init
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 from torchvision import models, transforms
-from utils.dataset_utils import PromptTrainDataset, PairedImageDataset, PromptTrainDataset_Simple
+from utils.dataset_utils import PairedImageDataset
 from net.model import PromptIR
-from utils.schedulers import LinearWarmupCosineAnnealingLR
 from utils.image_io import save_image_tensor
 import numpy as np
-import wandb
 from options import options as opt
-from lightning.pytorch.loggers import WandbLogger,TensorBoardLogger
 import tta
 from copy import deepcopy
-import utils.utils_tta as util
 from utils.val_utils import AverageMeter, compute_psnr_ssim
-import os
-import torch
 import logging
 import random
-from RDDM.net import ResidualDiffusionModel
-
-from net.model import StudentModel
 
 
 
-log_filename = 'train.log'
-logging.basicConfig(
-    level=logging.INFO, 
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler(log_filename, mode='w'), 
-        logging.StreamHandler()  
-    ]
-)
-logger = logging.getLogger(__name__) 
+ROOT = Path(__file__).resolve().parent
+logger = logging.getLogger(__name__)
+
+
+def configure_logging():
+    log_dir = ROOT / 'logs'
+    log_dir.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(levelname)s - %(message)s',
+        handlers=[
+            logging.FileHandler(log_dir / 'baseline_reproduction.log', mode='w'),
+            logging.StreamHandler(),
+        ],
+    )
 
 
 
@@ -169,51 +165,28 @@ class ResBlock(nn.Module):
         return x + self.block(x)  # 残差连接
 
 
-class Degradation(nn.Module):
-    def __init__(self,opt):
-        super().__init__()
-        self.gene_net = ResidualDiffusionModel(opt, debug=False)
-
-    
-    def train(self,input,target,name):
-        return self.gene_net.train(input,target,name)
-
-
-
-    def sample(self,input,name):
-        return self.gene_net.sample(input,name)
-
-
-
 def setup_tta(opt, model,logger):
     model = tta.configure_model(opt, model)
     params, _ = tta.collect_params(model)
     optimizer = optim.Adam(params, lr=opt.lr, betas=opt.betas)
-    return tta.SRTTA(opt, model, optimizer,logger)
+    return tta.SRTTA(opt, model, optimizer, logger=logger)
 
 
 def main(opt):
+    configure_logging()
     set_seed(23)
 
-    os.environ["CUDA_VISIBLE_DEVICES"] = "4"
+    lq_dir = ROOT / 'testdata' / 'Rain100H' / 'LQ'
+    gt_dir = ROOT / 'testdata' / 'Rain100H' / 'GT'
+    ckpt_path = ROOT / 'pretrain' / 'model.ckpt'
 
-    device = torch.device("cuda")
+    # ckpt_path = ROOT / 'pretrain' / 'epoch=80.ckpt'  # 5-task
 
-    lq_dir = '/data2/tn/code/work_tta/DCTTA/testdata/Rain100H/LQ'
-    gt_dir = '/data2/tn/code/work_tta/DCTTA/testdata/Rain100H/GT'
-
-    trainset = PromptTrainDataset_Simple(lq_dir, gt_dir, patch_size=320)
-
-    
-    train_loader = DataLoader(
-        trainset, batch_size=opt.batch_size, pin_memory=True,
-        shuffle=True, drop_last=True, num_workers=opt.num_workers
-    )
-    logger.info(f"训练集大小: {len(train_loader)}")
-
-    ckpt_path = "./pretrain/model.ckpt"
-
-    # ckpt_path = "./pretrain/epoch=80.ckpt" #5task
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(
+            f"PromptIR checkpoint not found: {ckpt_path}. "
+            "Place the official 3-task model.ckpt in the pretrain directory."
+        )
 
 
 
@@ -236,7 +209,9 @@ def main(opt):
     # tta_model.save(batch_idx, ckpt_name="promptir_5task_tta.ckpt")
 
     logger.info(f"-------------开始推理与评估--------------")
-    testset = PairedImageDataset(lq_dir, gt_dir)   
+    testset = PairedImageDataset(lq_dir, gt_dir)
+    if opt.max_samples is not None:
+        testset = Subset(testset, range(min(opt.max_samples, len(testset))))
     test_loader = DataLoader(
         testset, batch_size=1, pin_memory=True,
         shuffle=False, num_workers=opt.num_workers
@@ -252,6 +227,9 @@ def main(opt):
 
     # 这里可以用相同的 train_loader，也可以加载新的 test_loader
     
+    output_path = ROOT / 'results' / 'Rain100H_PromptIR_reproduction'
+    output_path.mkdir(parents=True, exist_ok=True)
+
     for batch_idx, (de_id, degrad_patch, clean_patch) in tqdm(enumerate(test_loader), total=len(test_loader), desc="Evaluation Progress"):
         degrad_patch = degrad_patch.cuda()
         clean_patch = clean_patch.cuda()
@@ -265,9 +243,8 @@ def main(opt):
         ssim_meter.update(ssim)
 
         # 保存恢复图像
-        output_path = '/data2/tn/code/work_tta/DCTTA/results/Rain100H_PromptIR_oral/'
-        subprocess.check_output(['mkdir', '-p', output_path])
-        save_image_tensor(restored, output_path + de_id[0].split('.')[0] + ".png")
+        output_file = output_path / f"{Path(de_id[0]).stem}.png"
+        save_image_tensor(restored, output_file)
 
     logger.info(f"平均PSNR: {psnr_meter.avg:.3f}, 平均SSIM: {ssim_meter.avg:.4f}")
     print(f"平均PSNR: {psnr_meter.avg:.3f}, 平均SSIM: {ssim_meter.avg:.4f}")
